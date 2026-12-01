@@ -87,7 +87,7 @@ async function applyStatus(env, meta, payment) {
 
 /* ---------- rotas ---------- */
 export async function onRequest({ request, env, params }) {
-  const path = (params.path || []).join("/");
+  const path = [].concat(params.path || []).join("/").replace(/\/+$/, "");
   const method = request.method;
   try {
     if (!env.HSG || !env.SESSION_SECRET || !env.ADMIN_PASSWORD) return J({ erro: "Servidor sem configuração: falta KV HSG, SESSION_SECRET ou ADMIN_PASSWORD." }, 500);
@@ -169,7 +169,7 @@ export async function onRequest({ request, env, params }) {
       return J({ ...meta, payload: qr.payload, img: qr.encodedImage, url: pay.invoiceUrl });
     }
 
-    const mc = path.match(/^cobrancas\/(pay_[A-Za-z0-9]{1,40})(?:\/(cancelar|simular))?$/);
+    const mc = path.match(/^cobrancas\/([A-Za-z0-9_-]{1,64})(?:\/(cancelar|simular))?$/);
     if (mc) {
       const r = await env.HSG.getWithMetadata("chg:" + mc[1], "json");
       if (!r.metadata) return J({ erro: "Cobrança não encontrada." }, 404);
@@ -193,7 +193,7 @@ export async function onRequest({ request, env, params }) {
       return J({ ok: true, url });
     }
 
-    return J({ erro: "Rota não encontrada." }, 404);
+    return J({ erro: `Rota não encontrada: ${method} /api/${path}` }, 404);
   } catch (e) {
     return J({ erro: e.message || "Erro no servidor." }, e.status && e.status < 500 ? 400 : 502);
   }
