@@ -8,6 +8,8 @@
 //   ADMIN_PASSWORD  senha para entrar no HSgestor (secreta)
 //   SESSION_SECRET  texto aleatório longo (secreto)
 //   WEBHOOK_TOKEN   texto aleatório de 32+ caracteres (secreto)
+//   PIX_DESTINO     sua chave Pix no banco principal (para onde o dinheiro vai)
+//   REPASSE_AUTO    "sim" para mandar cada pagamento recebido para o PIX_DESTINO
 // Ligação KV: HSG
 
 const J = (data, status = 200) =>
@@ -80,9 +82,44 @@ async function listChg(env) {
 async function applyStatus(env, meta, payment) {
   const st = payment.deleted ? "cancel" : ST_MAP[payment.status] || meta.st;
   if (st === meta.st) return meta;
-  const next = { ...meta, st, ...(st === "pago" ? { pagoEm: payment.paymentDate || payment.clientPaymentDate || brToday() } : {}) };
+  let next = { ...meta, st, ...(st === "pago" ? { pagoEm: payment.paymentDate || payment.clientPaymentDate || brToday() } : {}) };
   await saveChg(env, next);
+  if (st === "pago" && repasseAuto(env)) {
+    const r = await repasse(env, payment.netValue || meta.v, "HSgestor " + meta.id);
+    next = { ...next, rep: r.ok ? "ok" : "erro", ...(r.ok ? { repV: r.valor } : { repErr: r.erro }) };
+    await saveChg(env, next);
+  }
   return next;
+}
+
+/* ---------- repasse: Pix da Asaas para a chave fixa do banco principal ---------- */
+// O destino só existe na variável PIX_DESTINO do Cloudflare: ninguém muda pelo app.
+function destino(env) {
+  const k = String(env.PIX_DESTINO || "").trim();
+  if (!k) return null;
+  const d = k.replace(/\D/g, "");
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k)) return { key: k.toLowerCase(), type: "EVP" };
+  if (k.includes("@")) return { key: k.toLowerCase(), type: "EMAIL" };
+  if (k.startsWith("+")) return { key: "+" + d, type: "PHONE" };
+  if (d.length === 11 && /^[\d.\-\s]+$/.test(k)) return { key: d, type: "CPF" };
+  if (d.length === 14 && /^[\d.\-/\s]+$/.test(k)) return { key: d, type: "CNPJ" };
+  return null;
+}
+const repasseAuto = (env) => /^(sim|s|true|1|on)$/i.test(String(env.REPASSE_AUTO || "").trim()) && !!destino(env);
+const mask = (d) => (d.type === "CPF" ? "CPF ***." + d.key.slice(3, 6) + "." + d.key.slice(6, 9) + "-**" : d.type === "PHONE" ? "celular ****" + d.key.slice(-4) : d.type === "EMAIL" ? "e-mail " + d.key.replace(/^(.).*@/, "$1***@") : d.type + " ****" + d.key.slice(-4));
+async function repasse(env, quanto, desc) {
+  const d = destino(env);
+  if (!d) return { ok: false, erro: "PIX_DESTINO não configurado ou inválido." };
+  try {
+    const saldo = Number((await asaas(env, "GET", "/finance/balance")).balance) || 0;
+    const valor = Math.floor(Math.min(quanto == null ? saldo : Number(quanto), saldo) * 100) / 100;
+    if (!(valor > 0)) return { ok: false, erro: "Sem saldo disponível na Asaas." };
+    const t = await asaas(env, "POST", "/transfers", { value: valor, operationType: "PIX", pixAddressKey: d.key, pixAddressKeyType: d.type, description: desc });
+    await env.HSG.put("rep:" + Date.now(), JSON.stringify({ valor, id: t.id, st: t.status, desc }), { expirationTtl: 90 * 86400 });
+    return { ok: true, valor, id: t.id };
+  } catch (e) {
+    return { ok: false, erro: e.message || "Falha ao transferir." };
+  }
 }
 
 /* ---------- rotas ---------- */
@@ -123,7 +160,8 @@ export async function onRequest({ request, env, params }) {
     if (path === "status" && method === "GET") {
       let saldo = null, erro = null;
       if (asaasOk) { try { saldo = (await asaas(env, "GET", "/finance/balance")).balance; } catch (e) { erro = e.message; } }
-      return J({ ok: true, asaas: asaasOk, ambiente: isProd(env) ? "producao" : "teste", saldo, erro });
+      const d = destino(env);
+      return J({ ok: true, asaas: asaasOk, ambiente: isProd(env) ? "producao" : "teste", saldo, erro, repasse: { auto: repasseAuto(env), destino: d ? mask(d) : null } });
     }
 
     // Dados do gestor (lançamentos, metas...) para abrir em qualquer aparelho
@@ -183,6 +221,12 @@ export async function onRequest({ request, env, params }) {
         const p = await asaas(env, "POST", "/sandbox/payment/" + mc[1] + "/confirm");
         return J(await applyStatus(env, r.metadata, p));
       }
+    }
+
+    // Manda todo o saldo da Asaas para o banco principal (sempre para a chave fixa PIX_DESTINO)
+    if (path === "repasse" && method === "POST") {
+      const r = await repasse(env, null, "HSgestor saldo");
+      return r.ok ? J(r) : J({ erro: r.erro }, 400);
     }
 
     if (path === "webhook/ativar" && method === "POST") {
