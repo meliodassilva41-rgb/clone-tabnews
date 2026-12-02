@@ -188,7 +188,14 @@ export async function onRequest({ request, env, params }) {
     if (path === "webhook/ativar" && method === "POST") {
       if (!env.WEBHOOK_TOKEN || env.WEBHOOK_TOKEN.length < 32) return J({ erro: "Falta o WEBHOOK_TOKEN (32+ caracteres) no Cloudflare." }, 400);
       const url = new URL(request.url).origin + "/api/webhook";
-      const { email } = await request.json().catch(() => ({}));
+      let { email } = await request.json().catch(() => ({}));
+      // A Asaas de produção exige um e-mail para avisar se o webhook falhar: usa o da própria conta.
+      if (!email) email = env.WEBHOOK_EMAIL;
+      if (!email) {
+        const info = await asaas(env, "GET", "/myAccount/commercialInfo").catch(() => null);
+        email = info && info.email;
+      }
+      if (!email) return J({ erro: "A Asaas pede um e-mail: crie a variável WEBHOOK_EMAIL no Cloudflare com o seu e-mail e implante de novo." }, 400);
       await asaas(env, "POST", "/webhooks", { name: "HSgestor", url, ...(email ? { email } : {}), enabled: true, interrupted: false, apiVersion: 3, authToken: env.WEBHOOK_TOKEN, sendType: "SEQUENTIALLY", events: ["PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_OVERDUE", "PAYMENT_DELETED", "PAYMENT_REFUNDED"] });
       return J({ ok: true, url });
     }
